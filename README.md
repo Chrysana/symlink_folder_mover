@@ -4,6 +4,12 @@ A small Windows app that moves a folder somewhere else and leaves a **symbolic l
 
 Typical use: freeing up space on `C:` by moving a large folder (game data, caches, SDKs, etc.) to another drive without breaking the apps that use it.
 
+## Download
+
+Grab the latest build from [Releases](../../releases):
+- **`FolderMover.exe`** (~200 KB) — requires the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0).
+- **`FolderMover-standalone.exe`** (~70 MB) — no install needed; the .NET runtime is bundled.
+
 ## Usage
 
 1. Run `FolderMover.exe` (it will prompt for Administrator rights, which Windows requires to create directory symlinks).
@@ -31,10 +37,16 @@ Requires the [.NET 8 SDK](https://dotnet.microsoft.com/download) (or newer) on W
 dotnet build -c Release
 ```
 
-To produce a single self-contained executable:
+To produce a small single-file exe (requires the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) on the target machine):
 
 ```sh
-dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
+dotnet publish -c Release -r win-x64 -p:SelfContained=false -p:PublishSingleFile=true -o publish/fd
+```
+
+To produce a standalone exe that bundles the runtime (~70 MB):
+
+```sh
+dotnet publish -c Release -r win-x64 -p:SelfContained=true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish/sc
 ```
 
 ## Limitations

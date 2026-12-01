@@ -9,6 +9,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>FolderMover</AssemblyName>
     <RootNamespace>FolderMover</RootNamespace>
+    <Version>1.0.1</Version>
   </PropertyGroup>
 
 </Project>

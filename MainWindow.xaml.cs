@@ -1,8 +1,5 @@
 using Microsoft.Win32;
-using System;
 using System.IO;
-using System.Linq;
-using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 
@@ -19,66 +16,76 @@ public partial class MainWindow : Window
     {
         var dialog = new OpenFolderDialog { Title = "Select the folder to move" };
         if (dialog.ShowDialog() == true)
-        {
             SourcePath.Text = dialog.FolderName;
-        }
     }
 
     private void BrowseDestination_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFolderDialog { Title = "Select destination parent folder" };
         if (dialog.ShowDialog() == true)
-        {
             DestinationPath.Text = dialog.FolderName;
-        }
     }
 
     private void Path_TextChanged(object sender, TextChangedEventArgs e) => UpdatePreview();
 
     private void UpdatePreview()
     {
-        var source = SourcePath.Text.Trim();
-        var destParent = DestinationPath.Text.Trim();
-
-        if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(destParent))
+        if (!TryResolvePaths(out var source, out var finalDest))
         {
             PreviewPanel.Visibility = Visibility.Collapsed;
             return;
         }
 
-        var folderName = Path.GetFileName(source.TrimEnd('\\', '/'));
-        if (string.IsNullOrEmpty(folderName))
-        {
-            PreviewPanel.Visibility = Visibility.Collapsed;
-            return;
-        }
-
-        var finalDest = Path.Combine(destParent, folderName);
         PreviewMoveTo.Text = finalDest;
         PreviewSymlink.Text = $"{source}  →  {finalDest}";
         PreviewPanel.Visibility = Visibility.Visible;
     }
 
+    /// <summary>
+    /// Normalizes the two input boxes into an absolute source folder and the final
+    /// destination path (destination parent + source folder name).
+    /// </summary>
+    private bool TryResolvePaths(out string source, out string finalDest)
+    {
+        source = finalDest = "";
+        var rawSource = SourcePath.Text.Trim();
+        var rawDestParent = DestinationPath.Text.Trim();
+        if (rawSource.Length == 0 || rawDestParent.Length == 0)
+            return false;
+
+        try
+        {
+            source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rawSource));
+            var destParent = Path.GetFullPath(rawDestParent);
+            var folderName = Path.GetFileName(source);
+            if (folderName.Length == 0) // drive root
+                return false;
+            finalDest = Path.Combine(destParent, folderName);
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
     private async void MoveAndLink_Click(object sender, RoutedEventArgs e)
     {
-        var source = SourcePath.Text.Trim().TrimEnd('\\', '/');
-        var destParent = DestinationPath.Text.Trim().TrimEnd('\\', '/');
-
-        if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(destParent))
+        if (!TryResolvePaths(out var source, out var finalDest))
         {
-            MessageBox.Show("Please select both a source folder and a destination.", "Missing Input",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowError("Please select a valid source folder and destination.", "Missing Input", MessageBoxImage.Warning);
             return;
         }
+
+        var destParent = Path.GetDirectoryName(finalDest)!;
 
         if (!Directory.Exists(source))
         {
-            MessageBox.Show("Source folder does not exist.", "Error",
-                MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowError("Source folder does not exist.");
             return;
         }
 
-        if (new DirectoryInfo(source).Attributes.HasFlag(FileAttributes.ReparsePoint))
+        if (File.GetAttributes(source).HasFlag(FileAttributes.ReparsePoint))
         {
             MessageBox.Show("The source folder is already a symbolic link — nothing to do.", "Already a Symlink",
                 MessageBoxButton.OK, MessageBoxImage.Information);
@@ -87,30 +94,30 @@ public partial class MainWindow : Window
 
         if (!Directory.Exists(destParent))
         {
-            MessageBox.Show("Destination parent folder does not exist.", "Error",
-                MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowError("Destination parent folder does not exist.");
             return;
         }
 
-        var folderName = Path.GetFileName(source);
-        var finalDest = Path.Combine(destParent, folderName);
-
         if (source.Equals(finalDest, StringComparison.OrdinalIgnoreCase))
         {
-            MessageBox.Show("Source and destination are the same folder.", "Error",
-                MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowError("Source and destination are the same folder.");
+            return;
+        }
+
+        if (IsSubPathOf(finalDest, source))
+        {
+            ShowError("The destination cannot be inside the source folder.");
             return;
         }
 
         bool overwrite = false;
 
-        // Conflict check: destination exists and has files
         if (Directory.Exists(finalDest) && Directory.EnumerateFileSystemEntries(finalDest).Any())
         {
             var result = MessageBox.Show(
                 $"The destination already exists and is not empty:\n{finalDest}\n\n" +
-                "• Yes  — Merge (skip files that already exist at the destination)\n" +
-                "• No   — Replace (overwrite files that already exist)\n" +
+                "• Yes  — Merge (keep the destination's copy of any file that exists in both)\n" +
+                "• No   — Replace (overwrite with the source's copy)\n" +
                 "• Cancel — Abort",
                 "Destination Not Empty",
                 MessageBoxButton.YesNoCancel,
@@ -136,13 +143,13 @@ public partial class MainWindow : Window
             {
                 ProgressBar.Value = (double)info.Done / info.Total * 100;
                 ProgressPercent.Text = $"{info.Done} / {info.Total}";
-                Log($"[{info.Done + 1}/{info.Total}] {info.CurrentFile}");
+                Log($"[{info.Done + 1}/{info.Total}] {info.Status}");
             }
             else
             {
                 ProgressPercent.Text = "";
             }
-            ProgressStatus.Text = info.CurrentFile;
+            ProgressStatus.Text = info.Status;
         });
 
         try
@@ -152,21 +159,9 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             Log($"ERROR during move: {ex.Message}");
-            MessageBox.Show($"Failed to move folder:\n{ex.Message}", "Move Failed",
-                MessageBoxButton.OK, MessageBoxImage.Error);
-            ProgressPanel.Visibility = Visibility.Collapsed;
-            MoveButton.IsEnabled = true;
+            ShowError($"Failed to move folder:\n{ex.Message}", "Move Failed");
+            FinishOperation();
             return;
-        }
-
-        // Remove source if still present (e.g. manual copy path leaves an empty tree)
-        if (Directory.Exists(source))
-        {
-            try { Directory.Delete(source, true); }
-            catch (Exception ex)
-            {
-                Log($"WARNING: Could not remove original folder: {ex.Message}");
-            }
         }
 
         Log("Creating symbolic link...");
@@ -178,12 +173,11 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             Log($"ERROR creating symlink: {ex.Message}");
-            MessageBox.Show(
-                $"Files were moved but the symbolic link could not be created:\n{ex.Message}\n\n" +
+            ShowError(
+                $"Files were moved to:\n  {finalDest}\n\nbut the symbolic link could not be created:\n{ex.Message}\n\n" +
                 "Ensure the app is running as Administrator.",
-                "Symlink Failed",
-                MessageBoxButton.OK, MessageBoxImage.Error);
-            MoveButton.IsEnabled = true;
+                "Symlink Failed");
+            FinishOperation();
             return;
         }
 
@@ -197,13 +191,31 @@ public partial class MainWindow : Window
             $"Success!\n\nFolder moved to:\n  {finalDest}\n\nSymbolic link created at:\n  {source}",
             "Complete", MessageBoxButton.OK, MessageBoxImage.Information);
 
+        FinishOperation();
+    }
+
+    private void FinishOperation()
+    {
         ProgressPanel.Visibility = Visibility.Collapsed;
         MoveButton.IsEnabled = true;
     }
 
-    private record struct ProgressInfo(int Done, int Total, string CurrentFile, bool Indeterminate);
+    private static void ShowError(string message, string title = "Error", MessageBoxImage icon = MessageBoxImage.Error) =>
+        MessageBox.Show(message, title, MessageBoxButton.OK, icon);
 
-    // Moves source into dest. Uses fast Directory.Move when possible (same drive, dest absent).
+    private static bool IsSubPathOf(string path, string parent)
+    {
+        var prefix = Path.TrimEndingDirectorySeparator(parent) + Path.DirectorySeparatorChar;
+        return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private record struct ProgressInfo(int Done, int Total, string Status, bool Indeterminate);
+
+    /// <summary>
+    /// Moves <paramref name="source"/> to <paramref name="dest"/>. Uses a fast Directory.Move when
+    /// possible (same volume, dest absent); otherwise copies then deletes. The source is only deleted
+    /// if every file copied successfully, so a failed move never loses data.
+    /// </summary>
     private static void MoveDirectory(string source, string dest, bool overwrite, IProgress<ProgressInfo> progress)
     {
         if (!Directory.Exists(dest))
@@ -216,19 +228,39 @@ public partial class MainWindow : Window
             }
             catch (IOException)
             {
-                // Cross-drive move — fall through to manual copy
+                // Cross-volume move — fall through to copy + delete
             }
         }
 
-        // Manual copy + delete (cross-drive or dest already exists)
         int total = CountFiles(source);
-        int[] counter = [0];
-        CopyDirectory(source, dest, overwrite, progress, counter, total);
-        Directory.Delete(source, true);
+        int done = 0;
+        var failures = new List<string>();
+        CopyDirectory(source, dest, overwrite, progress, ref done, total, failures);
+
+        if (failures.Count > 0)
+        {
+            var shown = string.Join("\n", failures.Take(10));
+            var more = failures.Count > 10 ? $"\n...and {failures.Count - 10} more" : "";
+            throw new IOException(
+                $"{failures.Count} file(s) could not be copied. The original folder was left untouched " +
+                $"(files already copied remain at the destination).\n\n{shown}{more}");
+        }
+
+        progress.Report(new ProgressInfo(total, total, "Removing original folder...", true));
+        try
+        {
+            DeleteDirectory(source);
+        }
+        catch (Exception ex)
+        {
+            throw new IOException(
+                $"All files were copied to the destination, but the original folder could not be fully removed, " +
+                $"so the symbolic link was not created.\n\n{ex.Message}", ex);
+        }
     }
 
     private static void CopyDirectory(string source, string dest, bool overwrite,
-        IProgress<ProgressInfo> progress, int[] counter, int total)
+        IProgress<ProgressInfo> progress, ref int done, int total, List<string> failures)
     {
         Directory.CreateDirectory(dest);
 
@@ -236,32 +268,43 @@ public partial class MainWindow : Window
         {
             var fileName = Path.GetFileName(file);
             var destFile = Path.Combine(dest, fileName);
-            progress.Report(new ProgressInfo(counter[0], total, fileName, false));
-            if (overwrite || !File.Exists(destFile))
-                File.Copy(file, destFile, overwrite);
-            counter[0]++;
+            progress.Report(new ProgressInfo(done, total, fileName, false));
+            try
+            {
+                if (overwrite || !File.Exists(destFile))
+                    File.Copy(file, destFile, overwrite);
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"{file}: {ex.Message}");
+            }
+            done++;
         }
 
         foreach (var dir in Directory.EnumerateDirectories(source))
-        {
-            CopyDirectory(dir, Path.Combine(dest, Path.GetFileName(dir)), overwrite, progress, counter, total);
-        }
+            CopyDirectory(dir, Path.Combine(dest, Path.GetFileName(dir)), overwrite, progress, ref done, total, failures);
     }
 
-    private static int CountFiles(string dir)
+    /// <summary>Recursively deletes a directory, clearing read-only attributes that would otherwise block it.</summary>
+    private static void DeleteDirectory(string dir)
     {
-        int count = Directory.EnumerateFiles(dir).Count();
-        foreach (var sub in Directory.EnumerateDirectories(dir))
-            count += CountFiles(sub);
-        return count;
+        // Don't descend into junctions/symlinks — we must not touch files outside the tree being deleted.
+        var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+        foreach (var file in Directory.EnumerateFiles(dir, "*", options))
+        {
+            var attrs = File.GetAttributes(file);
+            if (attrs.HasFlag(FileAttributes.ReadOnly))
+                File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+        }
+        Directory.Delete(dir, true);
     }
+
+    private static int CountFiles(string dir) =>
+        Directory.GetFiles(dir, "*", SearchOption.AllDirectories).Length;
 
     private void Log(string message)
     {
-        Dispatcher.Invoke(() =>
-        {
-            LogBox.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}\n");
-            LogBox.ScrollToEnd();
-        });
+        LogBox.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}\n");
+        LogBox.ScrollToEnd();
     }
 }
